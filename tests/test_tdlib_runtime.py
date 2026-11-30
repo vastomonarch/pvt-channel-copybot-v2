@@ -1,4 +1,7 @@
 import asyncio
+import logging
+import sys
+import time
 import unittest
 
 from errors import TdError, TdTimeoutError
@@ -248,3 +251,67 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StderrPreservationTests(unittest.TestCase):
+    """td_set_log_file_path() re-points fd 2 at TDLib's native log.
+
+    Python's sys.stderr and every StreamHandler share fd 2, so without
+    the rebind in NativeTdLib._rebind_python_stderr() all bot logging
+    (startup errors included) silently vanished into the native log.
+    """
+
+    def test_python_logging_survives_fd2_hijack(self):
+        import io
+        import os
+        import tempfile
+
+        from tdlib_native import NativeTdLib
+
+        saved_stderr = sys.stderr
+        saved_dunder = sys.__stderr__
+        # capture destination: a real file behind fd 2
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "terminal.log")
+            hijacked = os.path.join(tmp, "tdlib_native.log")
+            for p in (target, hijacked):
+                open(p, "w").close()
+            orig_fd = os.dup(2)
+            try:
+                tfd = os.open(target, os.O_WRONLY)
+                os.dup2(tfd, 2)
+                os.close(tfd)
+                # rebuild sys.stderr over the (possibly new) fd 2
+                sys.stderr = io.TextIOWrapper(io.FileIO(2, "w", closefd=False),
+                                              encoding="utf-8", line_buffering=True)
+                sys.__stderr__ = sys.stderr
+                handler = logging.StreamHandler()
+                logging.getLogger().addHandler(handler)
+
+                # bot starts TDLib: rebind first, then TDLib takes fd 2
+                keep = NativeTdLib._rebind_python_stderr()
+                self.assertIsNotNone(keep)
+                hfd = os.open(hijacked, os.O_WRONLY)
+                os.dup2(hfd, 2)                              # td_set_log_file_path
+                os.close(hfd)
+
+                logging.getLogger("copybot.test").error("VITAL ERROR LINE")
+                print("VITAL PRINT LINE", file=sys.stderr)
+
+                sys.stderr.flush()
+                logging.getLogger().handlers[-1].flush()
+                time.sleep(0.05)
+
+                self.assertIn("VITAL ERROR LINE", open(target).read())
+                self.assertIn("VITAL PRINT LINE", open(target).read())
+                self.assertNotIn("VITAL ERROR LINE", open(hijacked).read())
+                # give fd 2 back (what configure_log does for children)
+                os.dup2(keep, 2)
+                os.close(keep)
+            finally:
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+                os.dup2(orig_fd, 2)
+                os.close(orig_fd)
+                sys.stderr = saved_stderr
+                sys.__stderr__ = saved_dunder

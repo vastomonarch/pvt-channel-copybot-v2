@@ -128,7 +128,7 @@ fi
 # ── 7. Interactive login (once, needs a TTY) ────────────────────────────────
 if [ "$WITH_LOGIN" -eq 1 ]; then
     say "starting interactive Telegram login (phone / code / 2FA)"
-    "$VENV/bin/python" "$ROOT/bot.py" || die "login failed"
+    "$VENV/bin/python" "$ROOT/bot.py" --login || die "login failed"
     say "login complete — TDLib session stored under data/tdlib/user"
 fi
 

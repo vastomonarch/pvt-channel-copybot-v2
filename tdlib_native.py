@@ -21,10 +21,12 @@ import ctypes
 import ctypes.util
 import glob
 import importlib.util
+import io
 import json
 import logging
 import os
 import platform
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -199,19 +201,81 @@ class NativeTdLib:
         self.configure_log(log_verbosity, log_file)
 
     def configure_log(self, verbosity: int, log_file: str) -> None:
-        """Route TDLib's native log away from stderr into a file."""
+        """Route TDLib's native log away from stderr into a file.
+
+        ``td_set_log_file_path`` re-points the process' C ``stderr``
+        (fd 2) at the native log file — and may do so again later when
+        the log rotates.  Python's ``sys.stderr`` and every
+        ``logging.StreamHandler`` created so far share that descriptor,
+        so without care *all* Python logging would silently vanish into
+        the TDLib log (startup errors included).  We therefore:
+
+        1. save a private copy of the original stderr and rebind
+           Python's ``sys.stderr``/handlers to it, and
+        2. hand fd 2 to TDLib for its native log, then immediately
+           give fd 2 back so subprocesses (and the ``.update``
+           re-exec) inherit the real terminal/journal, not the log
+           file.  TDLib keeps writing its native log through its own
+           internal handle either way.
+        """
         if self._log_configured:
             return
         self._cdll.td_set_log_verbosity_level(int(verbosity))
         if log_file:
             try:
                 Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+                saved_stderr = self._rebind_python_stderr()
                 self._cdll.td_set_log_file_path(log_file.encode())
                 # keep the native file from growing without bound (50 MB)
                 self._cdll.td_set_log_max_file_size(50 * 1024 * 1024)
+                if saved_stderr is not None:
+                    # give fd 2 back to child processes / re-exec
+                    try:
+                        os.dup2(saved_stderr, 2)
+                    except OSError:  # pragma: no cover - best effort
+                        pass
+                    finally:
+                        os.close(saved_stderr)
             except OSError as exc:  # pragma: no cover - log routing is best effort
                 log.warning("could not route TDLib log to %s: %s", log_file, exc)
         self._log_configured = True
+
+    @staticmethod
+    def _rebind_python_stderr() -> int | None:
+        """Move Python's stderr/logging onto a private dup of fd 2.
+
+        Called *before* TDLib takes fd 2 over.  ``sys.stderr``,
+        ``sys.__stderr__`` and any ``StreamHandler`` bound to the old
+        object are re-pointed at the saved descriptor, so bot logging
+        keeps flowing to the terminal/journal no matter what TDLib does
+        with fd 2 afterwards.  Returns the fd to restore fd 2 from
+        (caller closes it), or ``None`` if stderr could not be saved.
+        """
+        old = sys.stderr
+        if old is None:
+            return None
+        try:
+            saved = os.dup(2)
+        except OSError:
+            return None
+        try:
+            raw = io.FileIO(os.dup(saved), "w", closefd=True)
+            new = io.TextIOWrapper(
+                raw,
+                encoding=getattr(old, "encoding", None) or "utf-8",
+                errors=getattr(old, "errors", None) or "backslashreplace",
+                line_buffering=True)
+        except (OSError, ValueError):
+            os.close(saved)
+            return None
+        sys.stderr = new
+        if getattr(sys, "__stderr__", None) is old:
+            sys.__stderr__ = new
+        for handler in logging.getLogger().handlers:
+            if (isinstance(handler, logging.StreamHandler)
+                    and getattr(handler, "stream", None) is old):
+                handler.stream = new
+        return saved
 
     # -- handle lifecycle ------------------------------------------------
     def create_client(self) -> int:

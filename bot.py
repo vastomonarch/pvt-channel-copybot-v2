@@ -523,8 +523,9 @@ class JobProgress:
 # CopyBot — wiring, command handlers, callbacks, lifecycle
 # ===========================================================================
 class CopyBot:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, *, login_only: bool = False):
         self.cfg = cfg
+        self.login_only = login_only
         self.store: JobStore | None = None
         self.jobs: JobManager | None = None
         self.user: TDClient | None = None
@@ -547,6 +548,12 @@ class CopyBot:
         rc = await self.start()
         if rc != 0:
             return rc
+        if self.login_only:
+            # `python bot.py --login` — auth finished, session is stored
+            # under data/tdlib/; exit instead of entering the run loop.
+            log.info("login complete — TDLib session stored under %s",
+                     self.cfg.user_db_dir)
+            return await self._shutdown("login-only")
         # run until a signal (or .logout / .update) requests shutdown
         await self.shutdown_event.wait()
         reason = self._shutdown_reason
@@ -1531,7 +1538,7 @@ class CopyBot:
 # ===========================================================================
 # entry point
 # ===========================================================================
-async def _amain() -> int:
+async def _amain(login_only: bool = False) -> int:
     try:
         cfg = Config.from_env()
     except ConfigError as exc:
@@ -1539,11 +1546,13 @@ async def _amain() -> int:
         return 1
     _set_log_level(cfg.log_level)
     log.info("config: %s", cfg.redacted())
-    bot = CopyBot(cfg)
+    bot = CopyBot(cfg, login_only=login_only)
     try:
         return await bot.run()
     except DatabaseLockedError as exc:
         log.error("another copybot instance is already running: %s", exc)
+        log.error("stop it first (systemctl stop copybot, or kill the pid "
+                  "shown above), then retry")
         return 1
     except TDLibNotFoundError as exc:
         log.error("%s", exc)
@@ -1554,9 +1563,28 @@ async def _amain() -> int:
         return 0
 
 
-def main() -> int:
+_USAGE = """\
+usage: python bot.py [--login] [--help]
+
+  (no flags)   run the copybot (first run prompts for phone / code / 2FA)
+  --login      log in once (phone / code / 2FA), store the TDLib session
+               under data/tdlib/user, then exit — for install.sh --login
+  --help       show this message
+"""
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if "--help" in args or "-h" in args:
+        sys.stdout.write(_USAGE)
+        return 0
+    unknown = [a for a in args if a != "--login"]
+    if unknown:
+        sys.stderr.write(f"unknown argument(s): {' '.join(unknown)}\n"
+                         f"\n{_USAGE}")
+        return 2
     try:
-        return asyncio.run(_amain())
+        return asyncio.run(_amain(login_only="--login" in args))
     except KeyboardInterrupt:  # pragma: no cover
         return 0
 
